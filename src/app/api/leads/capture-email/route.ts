@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { callreadyQuizDb } from '@/lib/callready-quiz-db';
+import { dedupCheck } from '@/lib/sds';
 import { createCorsResponse, handleCorsOptions } from '@/lib/cors-headers';
 import { formatE164, formatPhoneForGHL } from '@/utils/phone-utils';
 import * as crypto from 'crypto';
@@ -311,6 +312,35 @@ export async function POST(request: NextRequest) {
       }
     }
 
+    // WO-1888 / DDS: SDS decides at the life submit (phone present), before
+    // the lead write. Policy is accept — a repeat still goes to the same agent,
+    // only tagged and announced in #notifications-leads. A session that
+    // already carries a decision keeps it, so a retry never reads as a
+    // repeat. Fail-open, bounded at 2s.
+    const sds =
+      isLifeInsuranceUs && phoneNumber && !existingLead?.sds_disposition
+        ? await dedupCheck({
+            brand: 'parentsimple.org',
+            funnel: 'life_insurance_us',
+            phone: trestleResult?.normalizedPhone || String(phoneNumber),
+            email,
+            session_id: sessionId || null,
+            submitted_fields: {
+              state: state || null,
+              age_range: quizAnswers?.age_range ?? null,
+              health_screen: quizAnswers?.health_screen ?? null,
+            },
+          })
+        : null;
+    const sdsFields =
+      sds && !sds.degraded
+        ? {
+            sds_identity_id: sds.identity_id,
+            sds_disposition: sds.disposition,
+            is_duplicate: sds.actions.mark_duplicate === true,
+          }
+        : {};
+
     // Get referrer and landing page from request headers
     const referrer = request.headers.get('referer') || request.headers.get('referrer') || null;
     const landingPage = request.headers.get('x-forwarded-url') || request.url || referrer || null;
@@ -412,6 +442,10 @@ export async function POST(request: NextRequest) {
       utm_campaign: utmCampaign,
       utm_term: utmTerm,
       utm_content: utmContent,
+      // WO-1888: a test submission is a test row, so it posts no Slack card,
+      // is never billed and stays out of drought baselines.
+      is_test: Boolean(testSubmission) || Boolean(existingLead?.is_test),
+      ...sdsFields,
       // Note: utm_id, gclid, fbclid, msclkid are stored in quiz_answers.utm_parameters JSONB
       // They are not top-level columns in the leads table schema
       // Optional columns removed - they don't exist in schema:
@@ -529,6 +563,16 @@ export async function POST(request: NextRequest) {
         lead = newLead;
         console.log('🟢 [LEAD] Lead created:', lead.id);
       }
+    }
+
+    // WO-1888: point the SDS scope at this row. Never blocks the lead.
+    if (lead?.id && sds?.scope_id && !sds.degraded) {
+      const { error: attachErr } = await callreadyQuizDb.rpc('sds_attach_lead', {
+        p_scope_id: sds.scope_id,
+        p_lead_id: lead.id,
+        p_disposition: sds.disposition,
+      });
+      if (attachErr) console.warn('⚠️ [LEAD] sds_attach_lead failed:', attachErr.message);
     }
 
     if (lead?.id) {
