@@ -3,6 +3,10 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   async redirects() {
     return [
+      // Footer menu links in the ParentSimple newsletter, sent and future.
+      { source: '/family', destination: '/articles', permanent: false },
+      { source: '/education', destination: '/college-planning', permanent: false },
+      { source: '/finance', destination: '/category/financial-planning', permanent: false },
       {
         source: '/canada-life',
         destination:
